@@ -1,0 +1,416 @@
+digraph orchestrator {
+    rankdir=TB;
+    fontname="Helvetica";
+    node [fontname="Helvetica", fontsize=11, style=filled, fillcolor="#f8f9fa", color="#333"];
+    edge [fontname="Helvetica", fontsize=9, color="#555"];
+
+    // ===== 入口 =====
+    start [label="🚀 /orchestrator 启动", shape=oval, fillcolor="#4a90d9", fontcolor=white, fontsize=12];
+    entry [label="入口判断", shape=diamond, fillcolor="#fff3cd"];
+    ask_id [label="要求用户提供 TaskId", shape=box, fillcolor="#ffeeba"];
+    check_state [label="检查状态文件\n.ai/state/<TaskId>-state.json", shape=diamond, fillcolor="#fff3cd"];
+
+    start -> entry;
+    entry -> check_state [label="用户提供 TaskId"];
+    entry -> ask_id [label="未提供 TaskId"];
+    ask_id -> check_state;
+
+    // ===== Session Resume =====
+    subgraph cluster_resume {
+        label="Session Resume";
+        style=dashed;
+        color="#999";
+        fontsize=10;
+
+        resume [label="读取状态文件", shape=box];
+        r_done [label="报告已完成\n不重新执行", shape=box, fillcolor="#d4edda"];
+        r_clarify [label="显示待澄清问题\n等待用户回答", shape=box, fillcolor="#cce5ff"];
+        r_cancelled [label="(1) 从上次恢复\n(2) 从 Stage 1 重来\n(3) 不做", shape=box, fillcolor="#e2e3e5"];
+        r_verify_fail [label="显示失败详情\nstageRetryCount / totalRetryCount\n询问是否重试", shape=box, fillcolor="#f8d7da"];
+        r_in_progress [label="从 currentStage\n/currentPhase 恢复", shape=box, fillcolor="#cce5ff"];
+
+        assess [label="评估澄清影响范围", shape=diamond, fillcolor="#fff3cd"];
+    }
+
+    check_state -> resume [label="存在"];
+    check_state -> s1_fetch [label="不存在"];
+
+    resume -> r_done [label="completed"];
+    resume -> r_clarify [label="pending_clarification"];
+    resume -> r_cancelled [label="cancelled/abandoned"];
+    resume -> r_verify_fail [label="verification_failed"];
+    resume -> r_in_progress [label="in_progress"];
+
+    r_clarify -> assess [label="用户提供答案"];
+    assess -> s3a_brain [label="影响架构\n回滚到 3a"];
+    assess -> s3b_plan [label="影响实现\n回滚到 3b"];
+    assess -> s3c_exec [label="仅影响剩余工作\n恢复 3c"];
+
+    r_verify_fail -> s5_verify [label="stage-5-push\n重试 Stage 5"];
+    r_verify_fail -> s5_verify [label="stage-8-sonar\n从 Stage 5 重跑\n(跳过 Stage 6)", style=dashed];
+
+    // ===== Stage 1 =====
+    subgraph cluster_s1 {
+        label="Stage 1: 获取 JIRA 任务 & CI/CD 信息";
+        style=filled;
+        fillcolor="#e8f4fd";
+        color="#369";
+        fontsize=11;
+
+        s1_fetch [label="通过 JIRA MCP\n获取任务详情", shape=box];
+        s1_mcp [label="MCP 可用?", shape=diamond, fillcolor="#fff3cd"];
+        s1_manual [label="(1) 用户手动提供描述\n(2) 停止修复 MCP", shape=box, fillcolor="#ffeeba"];
+        s1_show [label="展示任务摘要\n等用户确认\n（最多拒绝3次）", shape=box];
+        s1_cicd [label="获取 CI/CD 信息\nSSH→HTTPS 转换\nMCP 获取 appId / programName\nsonarPipelineId / deployPipelineId\n校验字段非 null\n存入 state.cicd", shape=box, fillcolor="#e3f2fd"];
+        s1_done [label="✓ Stage 1 完成", shape=box, fillcolor="#d4edda", fontsize=10];
+    }
+
+    s1_fetch -> s1_mcp;
+    s1_mcp -> s1_show [label="是"];
+    s1_mcp -> s1_manual [label="否"];
+    s1_manual -> s1_show [label="选1"];
+    s1_show -> s1_cicd [label="确认"];
+    s1_show -> s1_fetch [label="拒绝（<3次）"];
+    s1_cicd -> s1_done;
+
+    // ===== Stage 2 =====
+    subgraph cluster_s2 {
+        label="Stage 2: 创建开发分支";
+        style=filled;
+        fillcolor="#e8f4fd";
+        color="#369";
+        fontsize=11;
+
+        s2_fetch [label="git fetch origin\n（校验 origin 远程存在）", shape=box];
+        s2_check [label="分支 <TaskId>\n存在?", shape=diamond, fillcolor="#fff3cd"];
+        s2_pull [label="checkout + pull", shape=box];
+        s2_track [label="checkout -b\n跟踪远程", shape=box];
+        s2_local [label="checkout\n本地分支", shape=box];
+        s2_create [label="创建新分支\n基于 origin/master", shape=box];
+        s2_init [label="mkdir -p .ai/ 目录\n创建状态文件 schemaVersion:14\n提交初始状态", shape=box];
+        s2_done [label="✓ Stage 2 完成", shape=box, fillcolor="#d4edda", fontsize=10];
+    }
+
+    s1_done -> s2_fetch;
+    s2_fetch -> s2_check;
+    s2_check -> s2_pull [label="远程+本地"];
+    s2_check -> s2_track [label="仅远程"];
+    s2_check -> s2_local [label="仅本地"];
+    s2_check -> s2_create [label="不存在"];
+    s2_pull -> s2_init;
+    s2_track -> s2_init;
+    s2_local -> s2_init;
+    s2_create -> s2_init;
+    s2_init -> s2_done;
+
+    // ===== Stage 3 =====
+    subgraph cluster_s3 {
+        label="Stage 3: 开发（三阶段强制执行）";
+        style=filled;
+        fillcolor="#fce4ec";
+        color="#c62828";
+        fontsize=11;
+
+        s3a_brain [label="Phase 3a: 头脑风暴\n📤 Agent: superpowers:brainstormer\n产出: .ai/specs/<TaskId>-design.md\n更新 decision log", shape=box, fillcolor="#e3f2fd"];
+        s3a_check [label="结果?", shape=diamond, fillcolor="#fff3cd"];
+        s3a_commit [label="校验 PHASE_RESULT 字段\n提交状态文件", shape=box, fontsize=9];
+        abandon [label="❌ 删除半写 spec\n状态→abandoned\n停止工作流", shape=box, fillcolor="#f44336", fontcolor=white];
+
+        s3a_gate [label="👤 人工确认\n展示设计要点+风险\n确认进入规划?", shape=diamond, fillcolor="#bbdefb", color="#1565c0"];
+
+        s3b_plan [label="Phase 3b: 编写计划\n📤 Agent: superpowers:planner\n产出: .ai/plans/<TaskId>.md\n更新 decision log", shape=box, fillcolor="#e8f5e9"];
+        s3b_commit [label="校验 PHASE_RESULT 字段\n提交状态文件", shape=box, fontsize=9];
+
+        s3b_gate [label="👤 人工确认\n展示计划摘要+任务数\n确认进入执行?", shape=diamond, fillcolor="#bbdefb", color="#1565c0"];
+
+        s3c_exec [label="Phase 3c: 执行实现\n📤 Agent: superpowers:implementer\n逐任务 TDD 实现+提交\n更新 decision log", shape=box, fillcolor="#fff3e0"];
+        s3c_check [label="状态?", shape=diamond, fillcolor="#fff3cd"];
+        s3c_commit [label="提交状态文件", shape=box, fontsize=9];
+        s3c_fail [label="(1) 重试执行\n(2) 继续到 Stage 4\n(3) 停止调查", shape=box, fillcolor="#ffeeba"];
+    }
+
+    s2_done -> s3a_brain;
+    s3a_brain -> s3a_check;
+    s3a_check -> abandon [label="ABANDONED"];
+    s3a_check -> s3a_commit [label="completed"];
+    s3a_check -> s3a_commit [label="failed\n（提示用户）"];
+    s3a_commit -> s3a_gate;
+    s3a_gate -> s3b_plan [label="Y 确认"];
+    s3a_gate -> s3a_brain [label="N 修改反馈\n重跑 3a", style=dashed, color="#1565c0"];
+    s3b_plan -> s3b_commit;
+    s3b_commit -> s3b_gate;
+    s3b_gate -> s3c_exec [label="Y 确认"];
+    s3b_gate -> s3b_plan [label="N 修改反馈\n重跑 3b", style=dashed, color="#1565c0"];
+    s3c_exec -> s3c_check;
+    s3c_check -> s3c_commit [label="completed"];
+    s3c_check -> s3c_fail [label="failed"];
+    s3c_fail -> s3c_exec [label="重试"];
+    s3c_fail -> s3c_commit [label="继续"];
+    s3c_commit -> s4_uncommitted;
+
+    // ===== Stage 4: AI Code Review =====
+    subgraph cluster_s4 {
+        label="Stage 4: AI Code Review";
+        style=filled;
+        fillcolor="#fff8e1";
+        color="#f57f17";
+        fontsize=11;
+
+        s4_uncommitted [label="检查未提交变更\ngit status --porcelain", shape=box];
+        s4_review [label="📤 Agent: superpowers:code-reviewer\n全量 diff 审查\n架构 / 代码质量 / 测试 / 计划对齐", shape=box, fillcolor="#fff9c4"];
+        s4_result [label="发现问题?", shape=diamond, fillcolor="#fff3cd"];
+        s4_skip [label="记录到 decision log\n继续推送", shape=box, fillcolor="#ffeeba"];
+        s4_retry [label="stageRetryCount\n[stage-4-review] ≥ 6?", shape=diamond, fillcolor="#fff3cd"];
+        s4_fix [label="派发修复子agent\nstageRetryCount[stage-4-review]++\ntotalRetryCount++", shape=box, fillcolor="#ffeeba"];
+        s4_total [label="totalRetryCount ≥ 60?", shape=diamond, fillcolor="#fff3cd"];
+        s4_escalate [label="⚠️ 升级给用户\n手动介入", shape=box, fillcolor="#f44336", fontcolor=white];
+        s4_done [label="✓ Stage 4 通过\nreset stageRetryCount[stage-4-review]", shape=box, fillcolor="#d4edda", fontsize=10];
+    }
+
+    s4_uncommitted -> s4_review;
+    s4_review -> s4_result;
+    s4_result -> s4_done [label="无 Critical/Important 问题"];
+    s4_result -> s4_skip [label="用户选择跳过"];
+    s4_skip -> s4_done;
+    s4_result -> s4_retry [label="发现问题\n用户选择自动修复"];
+    s4_retry -> s4_escalate [label="是"];
+    s4_retry -> s4_fix [label="否"];
+    s4_fix -> s4_total;
+    s4_total -> s4_escalate [label="是"];
+    s4_total -> s4_review [label="否\n修复后重新审查"];
+
+    // ===== Stage 5: Verify & Push Code =====
+    subgraph cluster_s5 {
+        label="Stage 5: 验证 & 推送代码";
+        style=filled;
+        fillcolor="#e8f4fd";
+        color="#369";
+        fontsize=11;
+
+        s5_verify [label="📤 Agent: superpowers:verifier\n运行全量测试", shape=box];
+        s5_result [label="验证通过?", shape=diamond, fillcolor="#fff3cd"];
+        s5_push [label="git push -u origin <TaskId>", shape=box];
+        s5_retry [label="stageRetryCount\n[stage-5-push] ≥ 6?", shape=diamond, fillcolor="#fff3cd"];
+        s5_escalate [label="⚠️ 升级给用户\n手动介入", shape=box, fillcolor="#f44336", fontcolor=white];
+        s5_fix [label="派发修复子agent\nstageRetryCount[stage-5-push]++\ntotalRetryCount++", shape=box, fillcolor="#ffeeba"];
+        s5_total [label="totalRetryCount ≥ 60?", shape=diamond, fillcolor="#fff3cd"];
+        s5_push_err [label="区分错误类型\nnon-fast-forward: 提示 rebase\n其他: 报告错误等确认", shape=box, fillcolor="#ffeeba"];
+        s5_done [label="✓ Stage 5 完成\nreset stageRetryCount[stage-5-push]\nreset stageRetryCount[stage-4-review]", shape=box, fillcolor="#d4edda", fontsize=10];
+    }
+
+    s4_done -> s5_verify;
+    s5_verify -> s5_result;
+    s5_result -> s5_push [label="通过"];
+    s5_result -> s5_retry [label="失败"];
+    s5_retry -> s5_escalate [label="是"];
+    s5_retry -> s5_fix [label="否"];
+    s5_fix -> s5_total;
+    s5_total -> s5_escalate [label="是"];
+    s5_total -> s5_verify [label="否"];
+    s5_push -> s5_done [label="成功"];
+    s5_push -> s5_push_err [label="失败"];
+    s5_push_err -> s5_push [label="用户确认"];
+
+    // ===== Stage 6: 部署到测试环境 =====
+    subgraph cluster_s6 {
+        label="Stage 6: 部署到测试环境";
+        style=filled;
+        fillcolor="#e8f4fd";
+        color="#369";
+        fontsize=11;
+
+        s6_deploy [label="通过 CI/CD MCP\n触发 dev 分支部署\ndeployPipelineId", shape=box];
+        s6_poll [label="轮询流水线状态\n每30秒 / 最多60次(30分钟)", shape=box];
+        s6_pipe_result [label="部署完成?", shape=diamond, fillcolor="#fff3cd"];
+        s6_pipe_fail [label="(1) 重试（deployRetry < 3）\n(2) 停止并调查", shape=box, fillcolor="#ffeeba"];
+        s6_done [label="✓ Stage 6 完成\n报告部署状态", shape=box, fillcolor="#d4edda", fontsize=10];
+    }
+
+    s5_done -> s6_deploy;
+    s6_deploy -> s6_poll;
+    s6_poll -> s6_pipe_result;
+    s6_pipe_result -> s6_done [label="成功"];
+    s6_pipe_result -> s6_pipe_fail [label="失败/超时"];
+    s6_pipe_fail -> s6_deploy [label="重试（≤3次）"];
+
+    // ===== Stage 7: 创建 MR =====
+    subgraph cluster_s7 {
+        label="Stage 7: 合并到 Feature 分支（创建 MR）";
+        style=filled;
+        fillcolor="#e8f4fd";
+        color="#369";
+        fontsize=11;
+
+        s7_check [label="检查/创建\nfeature-<TaskId> 分支\n(需 code management MCP)\n检测历史残留提示用户", shape=box];
+        s7_mr_exist [label="MR 已存在\n且开启?", shape=diamond, fillcolor="#fff3cd"];
+        s7_merge [label="通过 code management MCP\n合并 dev → feature\n记录 mergeRequestUrl", shape=box];
+        s7_conflict [label="合并冲突?", shape=diamond, fillcolor="#fff3cd"];
+        s7_resolve [label="(1) 自动解决（最多2次）\n(2) 用户手动解决", shape=box, fillcolor="#ffeeba"];
+        s7_done [label="✓ Stage 7 完成\nMR 已创建", shape=box, fillcolor="#d4edda", fontsize=10];
+    }
+
+    s6_done -> s7_check;
+    s7_check -> s7_mr_exist;
+    s7_mr_exist -> s7_done [label="是\n跳过创建"];
+    s7_mr_exist -> s7_merge [label="否"];
+    s7_merge -> s7_conflict;
+    s7_conflict -> s7_done [label="否"];
+    s7_conflict -> s7_resolve [label="是"];
+    s7_resolve -> s7_merge [label="解决后重试"];
+
+    // ===== Stage 8: Sonar 质量门（MR 扫描）=====
+    subgraph cluster_s8 {
+        label="Stage 8: Sonar 质量门（MR 扫描）";
+        style=filled;
+        fillcolor="#f3e5f5";
+        color="#6a1b9a";
+        fontsize=11;
+
+        s8_parse [label="从 mergeRequestUrl\n解析项目路径 + MR IID", shape=box, fillcolor="#e1bee7"];
+        s8_poll [label="轮询流水线历史\npipelines_get_app_pipline_history_info\n匹配: hook触发 + MR ID\n每30秒×60次(30分钟)\n未找到→/ci-trigger（最多5次）", shape=box];
+        s8_pipe_result [label="MR 扫描\nPipeline 完成?", shape=diamond, fillcolor="#fff3cd"];
+
+        s8_build_err [label="build/编译错误?\n（多语言信号匹配）", shape=diamond, fillcolor="#fff3cd"];
+        s8_build_fix [label="派发 build 修复子agent\nstageRetryCount[stage-8-build]++\ntotalRetryCount++", shape=box, fillcolor="#fce4ec"];
+        s8_build_retry [label="stageRetryCount\n[stage-8-build] ≥ 5?", shape=diamond, fillcolor="#fff3cd"];
+        s8_build_escalate [label="⚠️ 升级给用户\nbuild 失败 5 次", shape=box, fillcolor="#f44336", fontcolor=white];
+
+        s8_pipe_fail [label="环境/基础设施错误\n/ci-trigger 重触发\n(triggerAttempt++)", shape=box, fillcolor="#ffeeba"];
+
+        s8_check [label="📤 Agent: superpowers:sonar-checker\n检查质量门状态 (MR 模式)\nprojectKey + pullRequest: mrIid", shape=box, fillcolor="#e1bee7"];
+        s8_sonar_result [label="Sonar 通过?", shape=diamond, fillcolor="#fff3cd"];
+        s8_retry [label="stageRetryCount\n[stage-8-sonar] ≥ 10?", shape=diamond, fillcolor="#fff3cd"];
+        s8_warn [label="⚠️ 第5次预警\n建议人工介入", shape=box, fillcolor="#fff3cd"];
+        s8_sonar_escalate [label="⚠️ 升级给用户\nSonar 失败 10 次", shape=box, fillcolor="#f44336", fontcolor=white];
+        s8_sonar_fix [label="派发 Sonar 修复子agent\nstageRetryCount[stage-8-sonar]++\ntotalRetryCount++", shape=box, fillcolor="#ffeeba"];
+        s8_total [label="totalRetryCount ≥ 60?", shape=diamond, fillcolor="#fff3cd"];
+        s8_done [label="✓ Stage 8 完成\nSonar 通过\nreset stageRetryCount[stage-8-sonar]", shape=box, fillcolor="#d4edda", fontsize=10];
+    }
+
+    s7_done -> s8_parse;
+    s8_parse -> s8_poll;
+    s8_poll -> s8_pipe_result;
+    s8_pipe_result -> s8_check [label="succeeded\nreset stage-8-build"];
+    s8_pipe_result -> s8_build_err [label="failed"];
+    s8_build_err -> s8_build_fix [label="是"];
+    s8_build_err -> s8_pipe_fail [label="否（环境错误）"];
+    s8_build_fix -> s8_build_retry;
+    s8_build_retry -> s8_build_escalate [label="是"];
+    s8_build_retry -> s5_verify [label="否\n回退 S5→S7→S8\n(跳过 S6)", style=dashed, color="#6a1b9a"];
+    s8_pipe_fail -> s8_poll [label="重触发\ntriggerAttempt<5"];
+
+    s8_check -> s8_sonar_result;
+    s8_sonar_result -> s8_done [label="PASSED"];
+    s8_sonar_result -> s8_retry [label="FAILED"];
+    s8_retry -> s8_sonar_escalate [label="≥10"];
+    s8_retry -> s8_warn [label="=5（预警）"];
+    s8_retry -> s8_sonar_fix [label="<10"];
+    s8_warn -> s8_sonar_fix;
+    s8_sonar_fix -> s8_total;
+    s8_total -> s8_sonar_escalate [label="是"];
+    s8_total -> s5_verify [label="否\n修复后回退\nS5→S7→S8\n(跳过 S6)", style=dashed, color="#6a1b9a"];
+
+    // ===== Stage 9: Code Review + Auto-Merge =====
+    subgraph cluster_s9 {
+        label="Stage 9: Code Review + 自动合并";
+        style=filled;
+        fillcolor="#e8eaf6";
+        color="#283593";
+        fontsize=11;
+
+        s9_approve [label="轮询 MR 评论\nGitLab API /notes（3次重试+backoff）\n读取 .ai/gitlab-token\n检测 /approve\n每60秒", shape=box, fillcolor="#c5cae9"];
+        s9_review_fb [label="检测到明确修改请求?\n询问用户是否修复", shape=diamond, fillcolor="#fff3cd"];
+        s9_review_fix [label="收集评审意见\n派发修复子agent\ntotalRetryCount++", shape=box, fillcolor="#ffeeba"];
+
+        s9_mr_check [label="检查 MR 状态\nGET /merge_requests/:iid", shape=box, fillcolor="#c5cae9"];
+        s9_mr_merged [label="MR 已合并?", shape=diamond, fillcolor="#fff3cd"];
+        s9_mr_accept [label="自动合并 MR\nPUT /merge_requests/:iid/merge", shape=box, fillcolor="#c5cae9"];
+        s9_merge_err [label="合并错误类型?", shape=diamond, fillcolor="#fff3cd"];
+        s9_merge_race [label="等5s 重查\nMR状态（竞态）", shape=box, fillcolor="#e8eaf6"];
+        s9_merge_pipeline [label="等待 pipeline\n30s×20次(10分钟)", shape=box, fillcolor="#e8eaf6"];
+        s9_merge_conflict [label="报告冲突\n等用户手动解决", shape=box, fillcolor="#ffeeba"];
+        s9_merge_other [label="重试（≤3次）\n失败则人工合并", shape=box, fillcolor="#ffeeba"];
+        s9_done [label="✓ Stage 9 完成\nReview 通过 + MR 已合并", shape=box, fillcolor="#d4edda", fontsize=10];
+    }
+
+    s8_done -> s9_approve;
+    s9_approve -> s9_review_fb [label="有明确修改请求\n无 /approve"];
+    s9_approve -> s9_mr_check [label="检测到\n/approve"];
+    s9_review_fb -> s9_review_fix [label="用户确认修复"];
+    s9_review_fb -> s9_approve [label="继续等待"];
+    s9_review_fix -> s5_verify [label="修复后回退\nS5→S7→S8→S9\n(跳过 S6)", style=dashed, color="#c62828"];
+
+    s9_mr_check -> s9_mr_merged;
+    s9_mr_merged -> s9_done [label="是\n已手动合并"];
+    s9_mr_merged -> s9_mr_accept [label="否"];
+    s9_mr_accept -> s9_done [label="合并成功"];
+    s9_mr_accept -> s9_merge_err [label="失败"];
+    s9_merge_err -> s9_merge_race [label="already merged"];
+    s9_merge_err -> s9_merge_pipeline [label="pipeline\n仍在运行"];
+    s9_merge_err -> s9_merge_conflict [label="merge conflict"];
+    s9_merge_err -> s9_merge_other [label="其他"];
+    s9_merge_race -> s9_done [label="确认已合并"];
+    s9_merge_pipeline -> s9_mr_accept [label="重试"];
+    s9_merge_conflict -> s9_mr_accept [label="用户解决后"];
+    s9_merge_other -> s9_mr_accept [label="重试"];
+    s9_merge_other -> s9_done [label="用户手动合并"];
+
+    // ===== Stage 10: 部署 Feature 分支 =====
+    subgraph cluster_s10 {
+        label="Stage 10: 部署 Feature 分支";
+        style=filled;
+        fillcolor="#e8f4fd";
+        color="#369";
+        fontsize=11;
+
+        s10_deploy [label="通过 CI/CD MCP\n触发 feature 分支部署\ndeployPipelineId", shape=box];
+        s10_check [label="部署成功?", shape=diamond, fillcolor="#fff3cd"];
+        s10_done [label="✓ 状态→completed", shape=box, fillcolor="#d4edda", fontsize=10];
+        s10_fail [label="收集日志\n自动分类错误类型", shape=box, fillcolor="#ffeeba"];
+        s10_classify [label="代码问题\n还是平台问题?", shape=diamond, fillcolor="#fff3cd"];
+        s10_wait [label="等平台恢复\n后重试（≤3次）", shape=box, fillcolor="#ffeeba"];
+    }
+
+    s9_done -> s10_deploy;
+    s10_deploy -> s10_check;
+    s10_check -> s10_done [label="成功"];
+    s10_check -> s10_fail [label="失败/超时"];
+    s10_fail -> s10_classify;
+    s10_classify -> s5_verify [label="代码问题\ntotalRetryCount++\n修复→S5→...→S10", style=dashed, color="#c62828"];
+    s10_classify -> s10_wait [label="平台问题"];
+    s10_wait -> s10_deploy [label="重试"];
+
+    // ===== 终点 =====
+    finish [label="🏁 工作流完成\nfeature-<TaskId> 已部署\n⬜ 服务可访问?\n⬜ 启动日志无报错?\n⬜ 关键功能验证?", shape=oval, fillcolor="#4caf50", fontcolor=white, fontsize=12];
+    s10_done -> finish;
+
+    // ===== 取消流程 =====
+    subgraph cluster_cancel {
+        label="任务取消（任意阶段可触发）";
+        style=dashed;
+        color="#999";
+        fontsize=10;
+
+        cancel [label="用户请求取消", shape=box, fillcolor="#e2e3e5"];
+        c_pause [label="(1) 暂停\n状态→cancelled\n保留所有内容", shape=box, fillcolor="#cce5ff"];
+        c_clean [label="(2) 清理\n删除状态+artifacts\n保留分支", shape=box, fillcolor="#ffeeba"];
+        c_full [label="(3) 完全清理\n删除所有内容+分支\n(需二次确认)", shape=box, fillcolor="#f8d7da"];
+    }
+
+    cancel -> c_pause;
+    cancel -> c_clean;
+    cancel -> c_full;
+
+    // ===== 子agent 失败处理 =====
+    subgraph cluster_fail {
+        label="子agent 失败处理";
+        style=dashed;
+        color="#999";
+        fontsize=10;
+
+        agent_fail [label="子agent 失败\n(超时/崩溃/错误)", shape=box, fillcolor="#f8d7da"];
+        agent_opts [label="(1) 重试同一阶段\n(2) 停止并保留状态", shape=box, fillcolor="#ffeeba"];
+    }
+
+    agent_fail -> agent_opts;
+}
