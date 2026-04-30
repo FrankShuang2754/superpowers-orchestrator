@@ -1,0 +1,1 @@
+本工具基于superpowers开发，根据团队工作流程编写了orchestrator工具，使用/orchestrator + 需求描述，AI助手将根据Harness规范流程完成需求开发。
